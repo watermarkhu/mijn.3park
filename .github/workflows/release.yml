@@ -141,6 +141,6 @@ jobs:
           serviceAccountJson: ${{ steps.auth.outputs.credentials_file_path }}
           packageName: com.watermarkhu.mijn3park
           releaseFiles: ${{ steps.pkg.outputs.aab }}
-          tracks: internal
+          tracks: internal,alpha
           status: completed
           releaseName: ${{ needs.release.outputs.version }}

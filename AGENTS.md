@@ -328,18 +328,7 @@ is routed back via `vm.reportApiFailure()` / `reportSessionExpired()`.
 
 ### Version control
 
-- The repo is managed with **GitButler** (`but`). Use a dedicated branch per
-  agent session; see the global agent guidance and the `gitbutler` skill for
-  commands and recipes.
-- **Linked worktrees + GitButler don't mix cleanly.** `but commit` is not
-  supported from inside a linked worktree, and committing there with plain
-  `git` leaves a real commit on top of the GitButler workspace commit, which
-  wedges `but` ("workspace commit isn't at the top" → it demands
-  `but teardown`). If you need parallel worktrees, either (a) drop out of
-  GitButler mode first (`but teardown --checkout-to <branch>`) and use plain
-  git throughout, or (b) stay in GitButler and commit from the **main checkout**
-  targeting `<worktree>:<path>` (`but commit -b <branch> <worktree>:<path>`).
-  Never run `but setup` from a linked worktree.
+- Use a dedicated branch per agent session.
 - Branch names must not collide with an existing ref: a local branch `feat`
   already exists, so `feat/…` fails with `fatal: cannot lock ref`. Prefer flat
   names such as `issue-NN-<slug>`.

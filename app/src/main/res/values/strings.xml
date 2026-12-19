@@ -43,7 +43,18 @@
     <string name="status_fixed_plate">Permit covers %1$s</string>
     <string name="fixed_plate_chip" translatable="false">★ %1$s</string>
     <string name="fixed_plate_covered">%1$s is the permit’s fixed plate and already covered</string>
-    <string name="status_active">Parking active for %1$s since %2$s</string>
+    <plurals name="status_active_count">
+        <item quantity="one">%1$d active parking session</item>
+        <item quantity="other">%1$d active parking sessions</item>
+    </plurals>
+    <string name="active_sessions_title">Active parking sessions</string>
+    <string name="session_since">Since %1$s</string>
+    <string name="session_ends_in_at">Ends in %1$s · at %2$s</string>
+    <string name="session_open_ended">Until stopped (renews after midnight)</string>
+    <string name="session_planned_badge">Planned</string>
+    <string name="session_product">Product: %1$s</string>
+    <string name="session_already_active">%1$s is already actively parked</string>
+    <string name="stop_session_for">Stop parking for %1$s</string>
     <string name="error_no_plate">Enter or select a license plate</string>
     <string name="error_no_product">Select a product first</string>
     <string name="set_default_product">Use as default product</string>
@@ -67,7 +78,6 @@
     <string name="set_end_time">Set end time (optional)</string>
     <string name="clear">Clear</string>
     <string name="ends_at">Ends at %1$s</string>
-    <string name="ends_in">Ends in %1$s</string>
     <!-- Date & time picker -->
     <string name="pick_date">Pick date</string>
     <string name="pick_time">Pick time</string>
@@ -125,6 +135,10 @@
     <string name="notification_channel_description">Shown while parking is active</string>
     <string name="notification_title">Parking active</string>
     <string name="notification_title_planned">Planned session active</string>
+    <plurals name="notification_title_multi">
+        <item quantity="one">%1$d parking session active</item>
+        <item quantity="other">%1$d parking sessions active</item>
+    </plurals>
     <string name="notification_text">%1$s · since %2$s</string>
     <string name="notification_text_balance">%1$s · since %2$s · balance %3$s</string>
     <string name="notification_text_until">%1$s · since %2$s · until %3$s</string>
@@ -136,6 +150,7 @@
     <string name="notification_stop_failed">Stop failed: %1$s</string>
     <string name="notification_logged_out">Logged out, please log in again</string>
     <string name="notification_action_stop">Stop</string>
+    <string name="notification_action_stop_plate">Stop %1$s</string>
 
     <!-- Session events & reminders -->
     <string name="notification_session_started">Planned session started for %1$s</string>

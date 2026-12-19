@@ -66,6 +66,15 @@ class MockBackend {
         ),
     )
 
+    private fun activeAction(a: Active): ActiveAction = ActiveAction(
+        id = a.actionId,
+        plate = a.plate,
+        nickname = favorites.firstOrNull { it.plate == a.plate }?.nickname,
+        timeStart = a.start,
+        timeEnd = a.end,
+        location = null,
+    )
+
     fun details(productId: String): ProductDetails {
         if (productId == permitId) {
             // Permit: fixed plate, always covered (no override active), no members.
@@ -78,23 +87,20 @@ class MockBackend {
         // The server auto-starts scheduled sessions once their time arrives.
         mergeDueScheduled()
 
+        val activeActions = active.map(::activeAction)
         val members = buildList {
             favorites.forEach { fav ->
-                val act = active.firstOrNull { it.plate == fav.plate }
                 add(
                     Member(
                         plate = fav.plate,
                         nickname = fav.nickname,
-                        active = act != null,
-                        actionId = act?.actionId,
-                        timeStart = act?.start,
-                        timeEnd = act?.end,
+                        active = active.any { it.plate == fav.plate },
                     )
                 )
             }
             // Plates parked but not saved as favorites.
             active.filter { a -> favorites.none { it.plate == a.plate } }.forEach { a ->
-                add(Member(a.plate, null, true, a.actionId, a.start, a.end))
+                add(Member(a.plate, null, true))
             }
         }
         val planned = scheduled.map {
@@ -112,6 +118,7 @@ class MockBackend {
             fixedPlate = null,
             fixedPlateActive = false,
             plannedActions = planned,
+            activeActions = activeActions,
         )
     }
 
@@ -159,12 +166,13 @@ class MockBackend {
     fun balance(@Suppress("UNUSED_PARAMETER") productId: String): Balance =
         Balance(amount = balanceAmount, currency = "€", lastModified = "20-09-2026 12:00")
 
-    fun start(productId: String, plate: String): String {
+    fun start(productId: String, plate: String, location: String?): ActiveAction {
         val p = normalizePlate(plate)
-        active.firstOrNull { it.plate == p }?.let { return it.actionId }
+        active.firstOrNull { it.plate == p }?.let { return activeAction(it) }
         val id = "demo-action-${actionCounter++}"
-        active.add(Active(p, id, TwoParkApi.nowTimestamp(), TwoParkApi.endOfTodayTimestamp()))
-        return id
+        val action = Active(p, id, TwoParkApi.nowTimestamp(), TwoParkApi.endOfTodayTimestamp())
+        active.add(action)
+        return activeAction(action)
     }
 
     fun stopAction(productId: String, actionId: String) {

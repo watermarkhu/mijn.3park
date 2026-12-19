@@ -38,7 +38,18 @@
     <string name="status_idle">Niet aan het parkeren</string>
     <string name="status_fixed_plate">Vergunning dekt %1$s</string>
     <string name="fixed_plate_covered">%1$s is het vaste kenteken van de vergunning en al gedekt</string>
-    <string name="status_active">Parkeren actief voor %1$s sinds %2$s</string>
+    <plurals name="status_active_count">
+        <item quantity="one">%1$d actieve parkeersessie</item>
+        <item quantity="other">%1$d actieve parkeersessies</item>
+    </plurals>
+    <string name="active_sessions_title">Actieve parkeersessies</string>
+    <string name="session_since">Sinds %1$s</string>
+    <string name="session_ends_in_at">Eindigt over %1$s · om %2$s</string>
+    <string name="session_open_ended">Tot gestopt (verlengt na middernacht)</string>
+    <string name="session_planned_badge">Gepland</string>
+    <string name="session_product">Product: %1$s</string>
+    <string name="session_already_active">%1$s parkeert al</string>
+    <string name="stop_session_for">Stop parkeren voor %1$s</string>
     <string name="error_no_plate">Voer een kenteken in of selecteer er een</string>
     <string name="error_no_product">Selecteer eerst een product</string>
     <string name="set_default_product">Als standaardproduct gebruiken</string>
@@ -62,7 +73,6 @@
     <string name="set_end_time">Eindtijd instellen (optioneel)</string>
     <string name="clear">Wissen</string>
     <string name="ends_at">Eindigt om %1$s</string>
-    <string name="ends_in">Eindigt over %1$s</string>
     <!-- Date & time picker -->
     <string name="pick_date">Datum kiezen</string>
     <string name="pick_time">Tijd kiezen</string>
@@ -120,6 +130,10 @@
     <string name="notification_channel_description">Zichtbaar zolang er wordt geparkeerd</string>
     <string name="notification_title">Parkeren actief</string>
     <string name="notification_title_planned">Geplande sessie actief</string>
+    <plurals name="notification_title_multi">
+        <item quantity="one">%1$d parkeersessie actief</item>
+        <item quantity="other">%1$d parkeersessies actief</item>
+    </plurals>
     <string name="notification_text">%1$s · sinds %2$s</string>
     <string name="notification_text_balance">%1$s · sinds %2$s · saldo %3$s</string>
     <string name="notification_text_until">%1$s · sinds %2$s · tot %3$s</string>
@@ -131,6 +145,7 @@
     <string name="notification_stop_failed">Stoppen mislukt: %1$s</string>
     <string name="notification_logged_out">Uitgelogd, log opnieuw in</string>
     <string name="notification_action_stop">Stop</string>
+    <string name="notification_action_stop_plate">Stop %1$s</string>
 
     <!-- Session events & reminders -->
     <string name="notification_session_started">Geplande sessie gestart voor %1$s</string>

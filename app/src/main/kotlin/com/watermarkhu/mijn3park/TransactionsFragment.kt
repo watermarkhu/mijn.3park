@@ -13,6 +13,7 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
+import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
 import com.google.android.material.color.MaterialColors
 import com.google.android.material.progressindicator.LinearProgressIndicator
 import kotlinx.coroutines.launch
@@ -26,6 +27,7 @@ class TransactionsFragment : Fragment(R.layout.fragment_transactions) {
     private lateinit var recycler: RecyclerView
     private lateinit var empty: TextView
     private lateinit var progress: LinearProgressIndicator
+    private lateinit var swipeRefresh: SwipeRefreshLayout
     private val adapter = TransactionAdapter()
 
     private var nextStart = 1
@@ -38,7 +40,12 @@ class TransactionsFragment : Fragment(R.layout.fragment_transactions) {
         recycler = view.findViewById(R.id.list)
         empty = view.findViewById(R.id.empty)
         progress = view.findViewById(R.id.progress)
+        swipeRefresh = view.findViewById(R.id.swipeRefresh)
         empty.setText(R.string.transactions_empty)
+
+        // The refresh layout's direct child is a FrameLayout, so ask the list.
+        swipeRefresh.setOnChildScrollUpCallback { _, _ -> recycler.canScrollVertically(-1) }
+        swipeRefresh.setOnRefreshListener { refresh() }
 
         recycler.layoutManager = LinearLayoutManager(requireContext())
         recycler.adapter = adapter
@@ -60,6 +67,15 @@ class TransactionsFragment : Fragment(R.layout.fragment_transactions) {
                 }
             }
         }
+    }
+
+    private fun refresh() {
+        if (loadedProductId.isBlank() || vm.health.value != HealthState.OK) {
+            swipeRefresh.isRefreshing = false
+            return
+        }
+        reset()
+        loadNextPage()
     }
 
     private fun reset() {
@@ -98,6 +114,7 @@ class TransactionsFragment : Fragment(R.layout.fragment_transactions) {
             } finally {
                 loading = false
                 progress.isVisible = false
+                swipeRefresh.isRefreshing = false
                 recycler.post { maybeFillScreen() }
             }
         }

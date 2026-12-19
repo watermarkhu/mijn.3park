@@ -17,6 +17,7 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
+import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.floatingactionbutton.ExtendedFloatingActionButton
@@ -39,6 +40,7 @@ class PlannedFragment : Fragment(R.layout.fragment_planned) {
     private lateinit var empty: TextView
     private lateinit var permitNotice: TextView
     private lateinit var progress: LinearProgressIndicator
+    private lateinit var swipeRefresh: SwipeRefreshLayout
     private lateinit var planFab: ExtendedFloatingActionButton
     private val adapter = PlannedAdapter()
 
@@ -47,6 +49,7 @@ class PlannedFragment : Fragment(R.layout.fragment_planned) {
         empty = view.findViewById(R.id.empty)
         permitNotice = view.findViewById(R.id.permitNotice)
         progress = view.findViewById(R.id.progress)
+        swipeRefresh = view.findViewById(R.id.swipeRefresh)
         planFab = view.findViewById(R.id.planFab)
         empty.setText(R.string.planned_empty)
         permitNotice.setText(R.string.planned_permit_unavailable)
@@ -62,6 +65,16 @@ class PlannedFragment : Fragment(R.layout.fragment_planned) {
         adapter.onCancel = { confirmCancel(it) }
 
         planFab.setOnClickListener { openEditor(null) }
+
+        // The refresh layout's direct child is a FrameLayout, so ask the list.
+        swipeRefresh.setOnChildScrollUpCallback { _, _ -> recycler.canScrollVertically(-1) }
+        swipeRefresh.setOnRefreshListener {
+            if (vm.health.value != HealthState.OK) {
+                swipeRefresh.isRefreshing = false
+            } else {
+                vm.refreshRemoteData().invokeOnCompletion { swipeRefresh.post { swipeRefresh.isRefreshing = false } }
+            }
+        }
 
         viewLifecycleOwner.lifecycleScope.launch {
             viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
@@ -96,6 +109,7 @@ class PlannedFragment : Fragment(R.layout.fragment_planned) {
         val permit = state.selectedProduct?.hasFixedPlate == true || state.details?.fixedPlate != null
         permitNotice.isVisible = permit
         planFab.isVisible = !permit
+        swipeRefresh.isEnabled = !permit
         if (permit) {
             recycler.isVisible = false
             empty.isVisible = false

@@ -11,6 +11,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
 /**
@@ -136,7 +137,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 syncPlannedSessions(product.id, details)
 
                 // Sync local state with the server (parking started/stopped elsewhere).
-                syncParkingSession(details)
+                syncActiveSessions(product.id, details)
 
                 healthAlertShown = false
                 _health.value = HealthState.OK
@@ -181,12 +182,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** Lightweight per-product refresh (details + balance); never upgrades health. */
-    fun refreshRemoteData() {
-        if (prefs.productId.isBlank()) return
-        viewModelScope.launch {
+    fun refreshRemoteData(): Job {
+        val productId = prefs.productId
+        if (productId.isBlank()) return Job().apply { complete() }
+        return viewModelScope.launch {
             try {
                 ensureLoggedIn()
-                val details = api.getDetails(prefs.productId)
+                val details = api.getDetails(productId)
+                if (productId != prefs.productId) return@launch
                 _state.update {
                     it.copy(
                         details = details,
@@ -195,12 +198,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     )
                 }
                 if (details.fixedPlate == null) {
-                    val balance = api.getBalance(prefs.productId)
+                    val balance = api.getBalance(productId)
                     prefs.lastBalance = balance.formatted
                     _state.update { it.copy(balance = balance.formatted) }
                 }
-                syncPlannedSessions(prefs.productId, details)
-                syncParkingSession(details)
+                syncPlannedSessions(productId, details)
+                syncActiveSessions(productId, details)
             } catch (_: AuthFailedException) {
                 _sessionExpired.tryEmit(Unit)
             } catch (_: SessionExpiredException) {
@@ -235,7 +238,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     it.copy(details = details, members = details.members, selectedProduct = selectedProduct())
                 }
                 syncPlannedSessions(productId, details)
-                syncParkingSession(details)
+                syncActiveSessions(productId, details)
             } catch (_: AuthFailedException) {
                 _sessionExpired.tryEmit(Unit)
             } catch (_: SessionExpiredException) {
@@ -248,50 +251,42 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** Align the local parking session with what the server reports. */
-    private fun syncParkingSession(details: ProductDetails) {
-        val activeMember = details.members.firstOrNull { it.active && it.actionId != null }
-        if (activeMember != null && !prefs.isParking) {
-            val now = System.currentTimeMillis()
-            val serverStart = activeMember.timeStart?.let { Planning.parseTimestamp(it) }?.takeIf { it > 0L }
-            val planned = prefs.allPlannedSessions().firstOrNull {
-                it.plate == activeMember.plate && it.startAt <= now && it.endAt > now
-            }
-            // A planned session the server auto-started may already have been
-            // announced by its start alarm; notifySessionStarted dedupes them.
-            if (planned != null) {
-                SessionScheduler.notifySessionStarted(getApplication(), planned.plate, planned.startAt)
-            }
-            // Adopt the session the server already has active (a web start, or a
-            // planned auto-start) instead of issuing another start action, which
-            // the server rejects (PRK-0005). Mirror the server's window: the
-            // merged planned end when it came from a plan, else the action's end.
-            val serverEnd = activeMember.timeEnd?.let { Planning.parseTimestamp(it) }?.takeIf { it > 0L }
-            prefs.activePlate = activeMember.plate
-            prefs.activeSince = serverStart ?: now
-            ParkingService.adopt(
-                getApplication(),
-                activeMember.plate,
-                serverStart ?: now,
-                planned?.endAt ?: serverEnd ?: 0L,
-                fromPlan = planned != null,
-            )
-            SessionScheduler.onActiveSessionChanged(getApplication())
-        } else if (activeMember == null && prefs.isParking) {
-            prefs.clearActiveParking()
-            ParkingService.stop(getApplication())
-            SessionScheduler.onActiveSessionChanged(getApplication())
-        }
+    /**
+     * Align the local active-session list with what the server reports for
+     * [productId]: adopt every externally started/auto-started action, update
+     * existing matches, and drop sessions that disappeared server-side.
+     */
+    private fun syncActiveSessions(productId: String, details: ProductDetails) {
+        val app = getApplication<Application>()
+        val result = ActiveSessionSync.reconcile(
+            before = prefs.activeSessions,
+            productId = productId,
+            actions = details.activeActions,
+            planned = prefs.allPlannedSessions(),
+            now = System.currentTimeMillis(),
+            pendingIds = details.plannedActions.map { it.id }.toSet(),
+        )
+        // A planned session the server auto-started may already have been
+        // announced by its start alarm; notifySessionStarted dedupes them.
+        result.adoptedPlanned.forEach { SessionScheduler.notifySessionStarted(app, it.plate, it.startAt) }
+        result.removed.forEach { ParkingService.cancelSessionAlarms(app, it) }
+        prefs.activeSessions = result.sessions
+
+        // Also runs when nothing changed, so the foreground service is alive
+        // after a cold start; sync() stops it when no sessions remain.
+        if (result.sessions.isNotEmpty() || result.removed.isNotEmpty()) ParkingService.sync(app)
+        SessionScheduler.onActiveSessionChanged(app)
     }
 
     /** Persist the merged planned sessions for [productId] and reschedule them. */
     private fun syncPlannedSessions(productId: String, details: ProductDetails) {
-        val activeEnds = details.members
-            .filter { it.active && it.actionId != null }
-            .mapNotNull { member ->
-                member.timeEnd?.let { Planning.parseTimestamp(it) }?.let { member.plate to it }
+        val activeEnds = details.activeActions
+            .mapNotNull { action ->
+                val end = action.timeEnd?.let { Planning.parseTimestamp(it) }?.takeIf { it > 0L } ?: return@mapNotNull null
+                action.plate to end
             }
-            .toMap()
+            .groupBy({ it.first }, { it.second })
+            .mapValues { (_, ends) -> ends.max() }
         SessionScheduler.onPlannedSessionsUpdated(
             getApplication(),
             productId,
@@ -332,7 +327,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** Full wipe shared by manual logout and expired-session auto-logout. */
     fun logout() {
         SessionScheduler.cancelAll(getApplication())
-        ParkingService.stop(getApplication())
+        ParkingService.shutdown(getApplication())
         api.logout()
         prefs.clearAll()
         appliedDefaultProduct = false

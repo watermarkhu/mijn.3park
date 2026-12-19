@@ -167,7 +167,6 @@ object SessionScheduler {
     fun onSessionEnded(context: Context, plate: String) {
         val app = context.applicationContext
         val prefs = Prefs(app)
-        cancelReminderAlarm(app)
         postSessionEvent(
             app,
             title = app.getString(R.string.notification_parking_ended),
@@ -181,10 +180,11 @@ object SessionScheduler {
         val prefs = Prefs(app)
         val now = System.currentTimeMillis()
         cancelReminderAlarm(app)
-        val session = currentSession(prefs, now) ?: return
-        postSessionReminder(app, session.plate)
-        val next = ReminderMath.nextReminderAt(now, prefs.reminderIntervalMinutes, session.endAt) ?: return
-        scheduleExactOrFallback(app, next, reminderPendingIntent(app, session))
+        val sessions = currentSessions(prefs, now)
+        if (sessions.isEmpty()) return
+        // One shared alarm drives the chain: remind for every running session.
+        sessions.forEach { postSessionReminder(app, it.plate) }
+        scheduleReminders(app, prefs)
     }
 
     /**
@@ -261,9 +261,12 @@ object SessionScheduler {
     private fun scheduleReminders(context: Context, prefs: Prefs) {
         cancelReminderAlarm(context)
         val now = System.currentTimeMillis()
-        val session = currentSession(prefs, now) ?: return
-        val next = ReminderMath.nextReminderAt(now, prefs.reminderIntervalMinutes, session.endAt) ?: return
-        scheduleExactOrFallback(context, next, reminderPendingIntent(context, session))
+        val interval = prefs.reminderIntervalMinutes
+        val next = currentSessions(prefs, now).mapNotNull { session ->
+            ReminderMath.nextReminderAt(now, interval, session.endAt)
+                ?.let { at -> session to at }
+        }.minByOrNull { it.second } ?: return
+        scheduleExactOrFallback(context, next.second, reminderPendingIntent(context, next.first))
     }
 
     private fun cancelReminderAlarm(context: Context) {
@@ -272,26 +275,26 @@ object SessionScheduler {
     }
 
     /**
-     * The session the reminder chain belongs to: the running manual session, or
-     * a planned session whose window currently contains [now]. A running
-     * session whose planned end already passed is treated as over (the local
-     * state is stale until the next server sync).
+     * Sessions the reminder chain belongs to: every running manual session
+     * (clamped to its planned end when known), plus planned sessions whose
+     * window currently contains [now] and that are not already represented by
+     * an active session.
      */
-    private fun currentSession(prefs: Prefs, now: Long): PlannedSession? {
-        if (prefs.isParking) {
-            if (prefs.activeEndAt > 0L) {
-                return PlannedSession(prefs.activePlate, prefs.activeSince, prefs.activeEndAt)
+    private fun currentSessions(prefs: Prefs, now: Long): List<PlannedSession> {
+        val active = prefs.activeSessions.map { session ->
+            val end = when {
+                session.endAt > 0L -> session.endAt
+                else -> prefs.allPlannedSessions()
+                    .filter { it.plate == session.plate && it.endAt > now }
+                    .maxOfOrNull { it.endAt } ?: 0L
             }
-            val planned = prefs.allPlannedSessions()
-                .filter { it.plate == prefs.activePlate }
-                .maxByOrNull { it.endAt }
-            if (planned != null) {
-                if (planned.endAt <= now) return null
-                return PlannedSession(prefs.activePlate, prefs.activeSince, planned.endAt)
-            }
-            return PlannedSession(prefs.activePlate, prefs.activeSince, 0L)
+            PlannedSession(session.plate, session.since, end)
         }
-        return prefs.allPlannedSessions().firstOrNull { it.startAt <= now && now < it.endAt }
+        val activePlates = active.map { it.plate }.toSet()
+        val planned = prefs.allPlannedSessions().filter {
+            it.startAt <= now && now < it.endAt && it.plate !in activePlates
+        }
+        return active + planned
     }
 
     private fun sessionPendingIntent(
@@ -339,7 +342,7 @@ object SessionScheduler {
         post(
             context,
             NotificationChannels.REMINDERS,
-            REMINDER_NOTIFICATION_ID,
+            REMINDER_NOTIFICATION_ID + 1000 + (plate.hashCode() and 0xFFFF),
             context.getString(R.string.notification_title),
             context.getString(R.string.notification_session_reminder, plate),
         )

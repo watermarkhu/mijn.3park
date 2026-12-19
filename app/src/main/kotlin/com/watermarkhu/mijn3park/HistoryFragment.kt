@@ -13,6 +13,7 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
+import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
 import com.google.android.material.progressindicator.LinearProgressIndicator
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
@@ -27,6 +28,7 @@ class HistoryFragment : Fragment(R.layout.fragment_history) {
     private lateinit var recycler: RecyclerView
     private lateinit var empty: TextView
     private lateinit var progress: LinearProgressIndicator
+    private lateinit var swipeRefresh: SwipeRefreshLayout
     private val adapter = HistoryAdapter()
 
     private var nextStart = 0
@@ -39,7 +41,12 @@ class HistoryFragment : Fragment(R.layout.fragment_history) {
         recycler = view.findViewById(R.id.list)
         empty = view.findViewById(R.id.empty)
         progress = view.findViewById(R.id.progress)
+        swipeRefresh = view.findViewById(R.id.swipeRefresh)
         empty.setText(R.string.history_empty)
+
+        // The refresh layout's direct child is a FrameLayout, so ask the list.
+        swipeRefresh.setOnChildScrollUpCallback { _, _ -> recycler.canScrollVertically(-1) }
+        swipeRefresh.setOnRefreshListener { refresh() }
 
         recycler.layoutManager = LinearLayoutManager(requireContext())
         recycler.adapter = adapter
@@ -61,6 +68,15 @@ class HistoryFragment : Fragment(R.layout.fragment_history) {
                 }
             }
         }
+    }
+
+    private fun refresh() {
+        if (loadedProductId.isBlank() || vm.health.value != HealthState.OK) {
+            swipeRefresh.isRefreshing = false
+            return
+        }
+        reset()
+        loadNextPage()
     }
 
     private fun reset() {
@@ -99,6 +115,7 @@ class HistoryFragment : Fragment(R.layout.fragment_history) {
             } finally {
                 loading = false
                 progress.isVisible = false
+                swipeRefresh.isRefreshing = false
                 // Content may not fill the screen yet: keep loading until it
                 // does. Defer until after layout so canScrollVertically is real.
                 recycler.post { maybeFillScreen() }

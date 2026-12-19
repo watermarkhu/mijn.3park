@@ -2,7 +2,7 @@
 
 [Nederlands](./LEESME.md)
 
-<img src="https://raw.githubusercontent.com/pioug/google-play-badges/refs/heads/main/svg/en.svg" height="40em" href="https://play.google.com/apps/internaltest/4701452654393961893">
+<img src="https://raw.githubusercontent.com/pioug/google-play-badges/refs/heads/main/svg/en.svg" height="40em" href="https://play.google.com/apps/testing/com.watermarkhu.mijn3park">
 
 <img src="store/icon.svg" alt="mijn.3park app icon" width="96" align="right"/>
 
