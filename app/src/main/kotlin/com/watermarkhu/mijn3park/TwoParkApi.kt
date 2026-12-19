@@ -83,10 +83,17 @@ data class Product(
 data class Member(
     val plate: String,
     val nickname: String?,
-    val active: Boolean,
-    val actionId: String?,
+    val active: Boolean = false,
+)
+
+/** One active parking action returned for a member/plate. */
+data class ActiveAction(
+    val id: String,
+    val plate: String,
+    val nickname: String?,
     val timeStart: String?,
     val timeEnd: String?,
+    val location: String?,
 )
 
 data class ProductDetails(
@@ -100,6 +107,8 @@ data class ProductDetails(
     val fixedPlateActive: Boolean,
     /** Future planned (SCHEDULED) actions, each a single-day leg. */
     val plannedActions: List<PlannedAction> = emptyList(),
+    /** Every currently active action across all members (one per active chain). */
+    val activeActions: List<ActiveAction> = emptyList(),
 )
 
 /**
@@ -575,25 +584,8 @@ class TwoParkApi {
         payload
     }
 
-    private fun extractParam(params: JSONArray?, label: String): String? {
-        if (params == null) return null
-        for (i in 0 until params.length()) {
-            val param = params.optJSONObject(i) ?: continue
-            if (param.optString("prr_label") == label) {
-                return param.optString("prr_value").takeIf { it.isNotBlank() }
-            }
-        }
-        return null
-    }
-
-    private fun extractActiveAction(member: JSONObject): JSONObject? {
-        val actions = member.optJSONArray("mbr_actions") ?: return null
-        for (i in 0 until actions.length()) {
-            val action = actions.optJSONObject(i) ?: continue
-            if (action.optString("atn_state") == "ACTIVE") return action
-        }
-        return null
-    }
+    private fun extractParam(params: JSONArray?, label: String): String? =
+        ActiveActionParser.paramByLabel(params, label)
 
     suspend fun getDetails(productId: String): ProductDetails {
         if (mock) return mockBackend.details(productId)
@@ -603,26 +595,26 @@ class TwoParkApi {
 
         val members = mutableListOf<Member>()
         val plannedActions = mutableListOf<PlannedAction>()
+        val activeActions = mutableListOf<ActiveAction>()
         val rawMembers = data.optJSONArray("pdt_members")
             ?: throw ApiIncompatibleException("get_category_product_details: missing pdt_members")
         for (i in 0 until rawMembers.length()) {
             val member = rawMembers.optJSONObject(i) ?: continue
             val plate = normalizePlate(member.optString("mbr_identifier"))
             val nickname = extractParam(member.optJSONArray("mbr_parameters"), "NICKNAME")
-            val action = extractActiveAction(member)
+            val actions = member.optJSONArray("mbr_actions")
+            val memberActive = ActiveActionParser.parse(actions, plate, nickname)
+            activeActions.addAll(memberActive)
             members.add(
                 Member(
                     plate = plate,
                     nickname = nickname,
-                    active = member.optString("mbr_active") == "YES",
-                    actionId = action?.optString("atn_id")?.takeIf { it.isNotBlank() },
-                    timeStart = action?.let { extractParam(it.optJSONArray("atn_parameters"), "TIMESTART") },
-                    timeEnd = action?.let { extractParam(it.optJSONArray("atn_parameters"), "TIMEEND") },
+                    active = memberActive.isNotEmpty(),
                 )
             )
             // Future sessions: SCHEDULED actions (which the server auto-starts)
             // belong to the member. Mirrors how the web splits active vs planned.
-            val actions = member.optJSONArray("mbr_actions") ?: continue
+            if (actions == null) continue
             for (j in 0 until actions.length()) {
                 val scheduled = actions.optJSONObject(j) ?: continue
                 if (scheduled.optString("atn_state") != "SCHEDULED") continue
@@ -666,6 +658,7 @@ class TwoParkApi {
             fixedPlate = fixedPlate?.takeIf { it.isNotBlank() },
             fixedPlateActive = fixedPlate != null && !overrideActive,
             plannedActions = plannedActions,
+            activeActions = activeActions,
         )
     }
 
@@ -689,10 +682,8 @@ class TwoParkApi {
         )
     }
 
-    private fun paramAt(params: JSONArray?, index: Int): String? {
-        if (params == null || index < 0 || index >= params.length()) return null
-        return params.optJSONObject(index)?.optString("prr_value")?.takeIf { it.isNotBlank() }
-    }
+    private fun paramAt(params: JSONArray?, index: Int): String? =
+        ActiveActionParser.paramAt(params, index)
 
     /** Parking history, paged by [startIndex]/[stopIndex] (10 rows per page). */
     suspend fun getActionHistory(
@@ -789,10 +780,13 @@ class TwoParkApi {
         )
     }
 
-    suspend fun findActiveMember(productId: String, plate: String): Member? {
+    suspend fun findActiveAction(productId: String, plate: String): ActiveAction? {
         val plateNorm = normalizePlate(plate)
-        return getMembers(productId).firstOrNull { it.plate == plateNorm && it.active && it.actionId != null }
+        return getDetails(productId).activeActions.firstOrNull { it.plate == plateNorm }
     }
+
+    suspend fun findActiveActionById(productId: String, actionId: String): ActiveAction? =
+        getDetails(productId).activeActions.firstOrNull { it.id == actionId }
 
     /**
      * Start parking now until 23:59:59 today.
@@ -802,21 +796,33 @@ class TwoParkApi {
      * multiple days is handled by re-issuing a start action after midnight
      * (see [ParkingService]).
      *
-     * Returns the action id of the newly started (verified) action.
+     * Returns the newly started (verified) active action.
      */
-    suspend fun start(productId: String, location: String?, plate: String): String {
-        if (mock) return mockBackend.start(productId, plate)
+    private val START_SKEW_MS = 5 * 60_000L
+
+    suspend fun start(productId: String, location: String?, plate: String): ActiveAction {
         val plateNorm = normalizePlate(plate)
+        if (mock) return mockBackend.start(productId, plateNorm, location)
         // Already active (started on the web, or auto-started from a planned
         // session): adopt the existing action instead of issuing a second start,
         // which the server rejects as PRK-0005.
-        findActiveMember(productId, plateNorm)?.actionId?.let { return it }
+        findActiveAction(productId, plateNorm)?.let { return it }
         val now = System.currentTimeMillis()
         postStartAction(productId, location, plateNorm, now, Planning.endOfDay(now))
 
-        // Verify the action is actually active and fetch its id.
-        repeat(3) {
-            findActiveMember(productId, plateNorm)?.actionId?.let { return it }
+        // Verify the action is actually active and fetch it. If the device
+        // clock is a little ahead of the server's, the server files the start
+        // as SCHEDULED for a moment before auto-starting it: accept that as a
+        // started session (same id; the server activates it on its own).
+        repeat(6) {
+            val details = getDetails(productId)
+            details.activeActions.firstOrNull { it.plate == plateNorm }?.let { return it }
+            val limit = System.currentTimeMillis() + START_SKEW_MS
+            details.plannedActions.firstOrNull {
+                it.plate == plateNorm && Planning.parseTimestamp(it.timeStart) <= limit
+            }?.let {
+                return ActiveAction(it.id, it.plate, it.nickname, it.timeStart, it.timeEnd, it.location)
+            }
             delay(1.seconds)
         }
         throw TwoParkException("Start not confirmed for $plateNorm")
@@ -1117,8 +1123,8 @@ class TwoParkApi {
 
     /** Stop any active action for [plate]. Returns true if something was stopped. */
     suspend fun stop(productId: String, plate: String): Boolean {
-        val member = findActiveMember(productId, plate) ?: return false
-        stopAction(productId, member.actionId!!)
+        val active = findActiveAction(productId, plate) ?: return false
+        stopAction(productId, active.id)
         return true
     }
 }

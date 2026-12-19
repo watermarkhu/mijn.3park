@@ -4,15 +4,18 @@ import android.content.Intent
 import android.content.res.ColorStateList
 import android.os.Bundle
 import android.view.View
-import android.widget.ImageView
+import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.net.toUri
+import androidx.core.view.isVisible
+import androidx.core.widget.TextViewCompat
 import androidx.fragment.app.Fragment
 import androidx.fragment.app.activityViewModels
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
+import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.card.MaterialCardView
 import com.google.android.material.chip.ChipGroup
@@ -25,8 +28,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import androidx.core.view.isVisible
-import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -50,16 +51,18 @@ class ParkFragment : Fragment(R.layout.fragment_park) {
     private lateinit var balanceText: TextView
     private lateinit var topupChip: View
     private lateinit var statusCard: MaterialCardView
-    private lateinit var statusIcon: ImageView
     private lateinit var endTimeRow: View
     private lateinit var endTimeLabel: TextView
     private lateinit var endTimeClear: MaterialButton
-    private lateinit var endCountdown: TextView
     private lateinit var plateChipsScroll: View
+    private lateinit var activeSessionsTitle: TextView
+    private lateinit var activeSessionsContainer: LinearLayout
 
     /** Planned end picked for the next start; 0 means open-ended. */
     private var selectedEndAt: Long = 0L
     private var countdownJob: Job? = null
+    private var activeRows: List<Pair<View, ActiveParkingSession>> = emptyList()
+    private var isBusy = false
 
     private var appState = AppState()
     private var refreshOnResume = false
@@ -87,12 +90,12 @@ class ParkFragment : Fragment(R.layout.fragment_park) {
         balanceText = view.findViewById(R.id.balanceText)
         topupChip = view.findViewById(R.id.topupChip)
         statusCard = view.findViewById(R.id.statusCard)
-        statusIcon = view.findViewById(R.id.statusIcon)
         endTimeRow = view.findViewById(R.id.endTimeRow)
         endTimeLabel = view.findViewById(R.id.endTimeLabel)
         endTimeClear = view.findViewById(R.id.endTimeClear)
-        endCountdown = view.findViewById(R.id.endCountdown)
         plateChipsScroll = view.findViewById(R.id.plateChipsScroll)
+        activeSessionsTitle = view.findViewById(R.id.activeSessionsTitle)
+        activeSessionsContainer = view.findViewById(R.id.activeSessionsContainer)
 
         selectedEndAt = savedInstanceState?.getLong(KEY_SELECTED_END_AT, 0L) ?: 0L
 
@@ -102,7 +105,7 @@ class ParkFragment : Fragment(R.layout.fragment_park) {
             selectedEndAt = 0L
             renderState()
         }
-        toggleButton.setOnClickListener { onToggleParking() }
+        toggleButton.setOnClickListener { onStartParking() }
 
         swipeRefresh.setOnRefreshListener { refresh() }
 
@@ -128,12 +131,12 @@ class ParkFragment : Fragment(R.layout.fragment_park) {
     override fun onResume() {
         super.onResume()
         ParkingService.onStateChanged = {
+            setBusy(false)
             renderState()
             ParkingService.lastError?.let { error ->
                 Toast.makeText(requireContext(), error, Toast.LENGTH_LONG).show()
                 ParkingService.lastError = null
             }
-            setBusy(busy = false)
         }
         renderState()
         if (refreshOnResume) {
@@ -160,17 +163,11 @@ class ParkFragment : Fragment(R.layout.fragment_park) {
 
     // --- Actions ---
 
-    private fun onToggleParking() {
+    private fun onStartParking() {
         if (vm.health.value != HealthState.OK) {
             Toast.makeText(requireContext(), R.string.health_unreliable_message, Toast.LENGTH_LONG).show()
             return
         }
-        if (prefs.isParking) {
-            setBusy(busy = true)
-            ParkingService.stop(requireContext())
-            return
-        }
-
         val plate = normalizePlate(plateInput.text?.toString().orEmpty())
         if (plate.isBlank()) {
             Toast.makeText(requireContext(), R.string.error_no_plate, Toast.LENGTH_SHORT).show()
@@ -186,8 +183,17 @@ class ParkFragment : Fragment(R.layout.fragment_park) {
                 return
             }
         }
-        if (prefs.productId.isBlank()) {
+        val productId = prefs.productId
+        if (productId.isBlank()) {
             Toast.makeText(requireContext(), R.string.error_no_product, Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (prefs.activeSessions.any { it.productId == productId && it.plate == plate }) {
+            Toast.makeText(
+                requireContext(),
+                getString(R.string.session_already_active, plate),
+                Toast.LENGTH_LONG,
+            ).show()
             return
         }
 
@@ -200,10 +206,22 @@ class ParkFragment : Fragment(R.layout.fragment_park) {
         }
 
         val endAt = selectedEndAt
+        selectedEndAt = 0L
         prefs.rememberPlate(plate)
         renderPlateChips()
+        renderState()
         setBusy(busy = true)
-        ParkingService.start(requireContext(), plate, endAt)
+        val location = appState.selectedProduct?.location ?: prefs.productLocation.takeIf { it.isNotBlank() }
+        ParkingService.start(requireContext(), productId, location, plate, endAt)
+    }
+
+    private fun onStopSession(session: ActiveParkingSession) {
+        if (vm.health.value != HealthState.OK) {
+            Toast.makeText(requireContext(), R.string.health_unreliable_message, Toast.LENGTH_LONG).show()
+            return
+        }
+        setBusy(busy = true)
+        ParkingService.stop(requireContext(), session.productId, session.actionId, session.plate)
     }
 
     // --- Rendering ---
@@ -219,7 +237,7 @@ class ParkFragment : Fragment(R.layout.fragment_park) {
         platePicker.setSuggestions(suggestions)
         // Prefill the fixed plate when the field is still empty.
         details.fixedPlate?.let { fixed ->
-            if (plateInput.text.isNullOrBlank() && !prefs.isParking) {
+            if (plateInput.text.isNullOrBlank()) {
                 platePicker.setText(fixed)
             }
         }
@@ -250,6 +268,68 @@ class ParkFragment : Fragment(R.layout.fragment_park) {
             savedPlates = prefs.savedPlates,
         )
     }
+
+    private fun renderActiveSessions() {
+        val sessions = prefs.activeSessions.sortedWith(
+            compareBy({ it.productId != prefs.productId }, { it.since }, { it.plate }),
+        )
+        activeSessionsTitle.isVisible = sessions.isNotEmpty()
+        activeSessionsContainer.isVisible = sessions.isNotEmpty()
+        activeSessionsContainer.removeAllViews()
+        val rows = mutableListOf<Pair<View, ActiveParkingSession>>()
+        sessions.forEach { session ->
+            val row = layoutInflater.inflate(R.layout.item_active_session, activeSessionsContainer, false)
+            bindActiveSession(row, session)
+            activeSessionsContainer.addView(row)
+            rows.add(row to session)
+        }
+        activeRows = rows
+    }
+
+    private fun bindActiveSession(row: View, session: ActiveParkingSession) {
+        val plate: TextView = row.findViewById(R.id.sessionPlate)
+        val badge: TextView = row.findViewById(R.id.sessionBadge)
+        val nickname: TextView = row.findViewById(R.id.sessionNickname)
+        val product: TextView = row.findViewById(R.id.sessionProduct)
+        val since: TextView = row.findViewById(R.id.sessionSince)
+        val stop: MaterialButton = row.findViewById(R.id.sessionStopButton)
+
+        plate.text = session.plate
+        nickname.text = session.nickname.orEmpty()
+        nickname.isVisible = !session.nickname.isNullOrBlank()
+        badge.setText(R.string.session_planned_badge)
+        badge.isVisible = session.fromPlan
+        val productName = if (session.productId == prefs.productId) {
+            prefs.productName
+        } else {
+            appState.products.firstOrNull { it.id == session.productId }?.displayName.orEmpty()
+        }
+        product.text = getString(R.string.session_product, productName)
+        product.isVisible = session.productId != prefs.productId && productName.isNotBlank()
+        since.text = getString(R.string.session_since, formatClock(session.since))
+        updateSessionEnd(row, session)
+
+        stop.contentDescription = getString(R.string.stop_session_for, session.plate)
+        stop.isEnabled = !isBusy
+        stop.setOnClickListener { onStopSession(session) }
+    }
+
+    private fun updateSessionEnd(row: View, session: ActiveParkingSession) {
+        val endView: TextView = row.findViewById(R.id.sessionEnd)
+        if (session.endAt <= 0L) {
+            endView.setText(R.string.session_open_ended)
+            return
+        }
+        val remaining = (session.endAt - System.currentTimeMillis()).coerceAtLeast(0L)
+        endView.text = getString(
+            R.string.session_ends_in_at,
+            formatRemaining(remaining),
+            formatEndShort(session.endAt),
+        )
+    }
+
+    private fun formatClock(millis: Long): String =
+        SimpleDateFormat("HH:mm", Locale.ROOT).format(Date(if (millis > 0L) millis else System.currentTimeMillis()))
 
     // --- Balance top-up ---
 
@@ -380,50 +460,35 @@ class ParkFragment : Fragment(R.layout.fragment_park) {
     }
 
     private fun renderState() {
-        val parking = prefs.isParking
-        if (parking) {
-            val since = SimpleDateFormat("HH:mm", Locale.ROOT).format(Date(prefs.activeSince))
-            statusText.text = getString(R.string.status_active, prefs.activePlate, since)
-            toggleButton.setText(R.string.stop_parking)
-            plateInput.setText(prefs.activePlate, false)
-            plateInput.isEnabled = false
+        renderActiveSessions()
+        val sessions = prefs.activeSessions
+        val hasSessions = sessions.isNotEmpty()
+        val details = appState.details
+
+        statusText.text = when {
+            (details?.fixedPlate != null) && details.fixedPlateActive ->
+                getString(R.string.status_fixed_plate, details.fixedPlate)
+            hasSessions -> resources.getQuantityString(R.plurals.status_active_count, sessions.size, sessions.size)
+            else -> getString(R.string.status_idle)
+        }
+        toggleButton.setText(R.string.start_parking)
+        plateInput.isEnabled = !isPermitProduct
+        plateChipsScroll.isVisible = !isPermitProduct
+        toggleButton.isVisible = !isPermitProduct
+        endTimeRow.isVisible = !isPermitProduct
+
+        endTimeLabel.text = if (selectedEndAt > 0L) {
+            getString(R.string.ends_at, formatEndShort(selectedEndAt))
         } else {
-            val details = appState.details
-            if ((details?.fixedPlate != null) && details.fixedPlateActive) {
-                statusText.text = getString(R.string.status_fixed_plate, details.fixedPlate)
-            } else {
-                statusText.setText(R.string.status_idle)
-            }
-            toggleButton.setText(R.string.start_parking)
-            plateInput.isEnabled = !isPermitProduct
+            getString(R.string.set_end_time)
         }
+        endTimeClear.isVisible = selectedEndAt > 0L
 
-        // Permits are always-on: hide start/stop entirely (unless a session
-        // is somehow running, so it can still be stopped).
-        toggleButton.visibility = if (isPermitProduct && !parking) View.GONE else View.VISIBLE
-
-        // Plate chips only make sense before starting: hide them while parking.
-        plateChipsScroll.visibility = if (parking) View.GONE else View.VISIBLE
-
-        // Planned end time: selector while idle (permits excluded), live
-        // countdown while parking. The idle pick is consumed once parking
-        // starts; the service owns prefs.activeEndAt.
-        if (parking) selectedEndAt = 0L
-        endTimeRow.visibility = if (!parking && !isPermitProduct) View.VISIBLE else View.GONE
-        if (!parking) {
-            endTimeLabel.text = if (selectedEndAt > 0L) {
-                getString(R.string.ends_at, formatEndShort(selectedEndAt))
-            } else {
-                getString(R.string.set_end_time)
-            }
-            endTimeClear.visibility = if (selectedEndAt > 0L) View.VISIBLE else View.GONE
-        }
-        updateCountdown()
         startCountdownTicker()
 
-        // MD3 tonal states: primary container while parking or while the
-        // permit's fixed plate is covered, neutral otherwise.
-        val highlighted = parking || appState.details?.fixedPlateActive == true
+        // MD3 tonal states: primary container while any session is active or
+        // the permit's fixed plate is covered, neutral otherwise.
+        val highlighted = hasSessions || details?.fixedPlateActive == true
         val cardBg = MaterialColors.getColor(
             statusCard,
             if (highlighted) com.google.android.material.R.attr.colorPrimaryContainer
@@ -436,33 +501,27 @@ class ParkFragment : Fragment(R.layout.fragment_park) {
         )
         statusCard.setCardBackgroundColor(cardBg)
         statusText.setTextColor(cardFg)
-        statusIcon.imageTintList = ColorStateList.valueOf(cardFg)
+        TextViewCompat.setCompoundDrawableTintList(statusText, ColorStateList.valueOf(cardFg))
         balanceText.setTextColor(
             if (highlighted) cardFg
             else MaterialColors.getColor(balanceText, com.google.android.material.R.attr.colorOnSurfaceVariant)
         )
-        endCountdown.setTextColor(balanceText.currentTextColor)
 
-        // Stop is a destructive action: switch the button to error tones.
         toggleButton.backgroundTintList = ColorStateList.valueOf(
-            MaterialColors.getColor(
-                toggleButton,
-                if (parking) androidx.appcompat.R.attr.colorError
-                else androidx.appcompat.R.attr.colorPrimary,
-            )
+            MaterialColors.getColor(toggleButton, androidx.appcompat.R.attr.colorPrimary)
         )
         toggleButton.setTextColor(
-            MaterialColors.getColor(
-                toggleButton,
-                if (parking) com.google.android.material.R.attr.colorOnError
-                else com.google.android.material.R.attr.colorOnPrimary,
-            )
+            MaterialColors.getColor(toggleButton, com.google.android.material.R.attr.colorOnPrimary)
         )
     }
 
     private fun setBusy(busy: Boolean) {
+        isBusy = busy
         toggleButton.isEnabled = !busy
         progress.visibility = if (busy) View.VISIBLE else View.GONE
+        activeRows.forEach { (row, _) ->
+            row.findViewById<MaterialButton>(R.id.sessionStopButton)?.isEnabled = !busy
+        }
     }
 
     // --- Planned end time ---
@@ -483,7 +542,7 @@ class ParkFragment : Fragment(R.layout.fragment_park) {
         val endDay = Calendar.getInstance().apply { timeInMillis = endAtMillis }
         val today = Calendar.getInstance()
         val sameDay = endDay[Calendar.YEAR] == today[Calendar.YEAR] &&
-            endDay[Calendar.DAY_OF_YEAR] == today[Calendar.DAY_OF_YEAR]                    
+            endDay[Calendar.DAY_OF_YEAR] == today[Calendar.DAY_OF_YEAR]
         val pattern = if (sameDay) "HH:mm" else "EEE d MMM, HH:mm"
         return SimpleDateFormat(pattern, Locale.getDefault()).format(Date(endAtMillis))
     }
@@ -501,24 +560,13 @@ class ParkFragment : Fragment(R.layout.fragment_park) {
         }
     }
 
-    private fun updateCountdown() {
-        val endAt = prefs.activeEndAt
-        if (!prefs.isParking || endAt <= 0L) {
-            endCountdown.visibility = View.GONE
-            return
-        }
-        val remaining = (endAt - System.currentTimeMillis()).coerceAtLeast(0L)
-        endCountdown.text = getString(R.string.ends_in, formatRemaining(remaining))
-        endCountdown.visibility = View.VISIBLE
-    }
-
     private fun startCountdownTicker() {
         countdownJob?.cancel()
-        if (!prefs.isParking || prefs.activeEndAt <= 0L) return
+        if (activeRows.none { it.second.endAt > 0L }) return
         countdownJob = viewLifecycleOwner.lifecycleScope.launch {
             while (isActive) {
                 delay(1.seconds)
-                updateCountdown()
+                activeRows.forEach { (row, session) -> updateSessionEnd(row, session) }
             }
         }
     }

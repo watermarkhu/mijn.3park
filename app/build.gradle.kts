@@ -46,7 +46,7 @@ android {
 
     // With built-in Kotlin (AGP 9+), the Kotlin jvmTarget defaults to
     // targetCompatibility, and src/main/kotlin is a default source directory.
-    // 11 is required by current AndroidX artifacts (e.g. fragment-ktx 1.9.0).
+    // 11 is required by current AndroidX artifacts (e.g. fragment-ktx 1.9.2).
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_11
         targetCompatibility = JavaVersion.VERSION_11
@@ -71,7 +71,7 @@ dependencies {
     implementation("androidx.appcompat:appcompat:1.8.0")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.11.1")
     implementation("androidx.lifecycle:lifecycle-viewmodel-ktx:2.11.1")
-    implementation("androidx.fragment:fragment-ktx:1.9.1")
+    implementation("androidx.fragment:fragment-ktx:1.9.2")
     implementation("androidx.recyclerview:recyclerview:1.4.0")
     implementation("androidx.swiperefreshlayout:swiperefreshlayout:1.2.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")
@@ -80,4 +80,5 @@ dependencies {
     implementation("androidx.preference:preference-ktx:1.2.1")
 
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20261213")
 }

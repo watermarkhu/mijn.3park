@@ -13,10 +13,12 @@ import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
@@ -25,12 +27,13 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * Foreground service that keeps parking active until the user stops it.
+ * Foreground service that keeps every active parking session running.
  *
  * The 2Park API only allows starting parking until 23:59:59 of the current
  * day ("today" and "future days" use different mechanics on the platform).
- * To support open-ended parking, this service schedules an exact alarm just
- * after midnight that re-issues a fresh start action for the new day.
+ * Each open-ended session therefore gets its own midnight renewal alarm, and
+ * each planned end gets its own auto-stop alarm. Multiple plates can be active
+ * at once and are stopped independently.
  */
 class ParkingService : Service() {
 
@@ -39,14 +42,19 @@ class ParkingService : Service() {
         const val ACTION_STOP = "com.watermarkhu.mijn3park.action.STOP"
         const val ACTION_RENEW = "com.watermarkhu.mijn3park.action.RENEW"
         const val ACTION_AUTO_STOP = "com.watermarkhu.mijn3park.action.AUTO_STOP"
-        const val ACTION_ADOPT = "com.watermarkhu.mijn3park.action.ADOPT"
+        const val ACTION_SYNC = "com.watermarkhu.mijn3park.action.SYNC"
+        const val EXTRA_PRODUCT_ID = "product_id"
         const val EXTRA_PLATE = "plate"
-        const val EXTRA_START_AT = "start_at"
+        const val EXTRA_LOCATION = "location"
+        const val EXTRA_ACTION_ID = "action_id"
         const val EXTRA_END_AT = "end_at"
-        const val EXTRA_FROM_PLAN = "from_plan"
 
         const val CHANNEL_ID = NotificationChannels.ACTIVE
         const val NOTIFICATION_ID = 1
+
+        private const val MAX_NOTIFICATION_STOP_ACTIONS = 3
+        private const val RETRY_DELAY_MS = 5 * 60_000L
+        private const val PENDING_FLAGS = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
 
         /** Invoked on the main thread whenever parking state changes. */
         @Volatile
@@ -55,31 +63,54 @@ class ParkingService : Service() {
         @Volatile
         var lastError: String? = null
 
-        fun start(context: Context, plate: String, endAt: Long = 0L) {
+        fun start(
+            context: Context,
+            productId: String,
+            location: String?,
+            plate: String,
+            endAt: Long = 0L,
+        ) {
             val intent = Intent(context, ParkingService::class.java)
                 .setAction(ACTION_START)
+                .putExtra(EXTRA_PRODUCT_ID, productId)
+                .putExtra(EXTRA_LOCATION, location.orEmpty())
                 .putExtra(EXTRA_PLATE, normalizePlate(plate))
                 .putExtra(EXTRA_END_AT, endAt)
-            if (Build.VERSION.SDK_INT >= 26) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
-            }
+            startService(context, intent)
         }
 
-        /**
-         * Adopt a session the server already reports as active (started on the
-         * web, or auto-started from a planned session) without issuing a start
-         * action. [startAt]/[endAt] come from the server; 0 means unknown /
-         * open-ended.
-         */
-        fun adopt(context: Context, plate: String, startAt: Long, endAt: Long, fromPlan: Boolean = false) {
+        fun stop(
+            context: Context,
+            productId: String,
+            actionId: String,
+            plate: String,
+        ) {
             val intent = Intent(context, ParkingService::class.java)
-                .setAction(ACTION_ADOPT)
+                .setAction(ACTION_STOP)
+                .putExtra(EXTRA_PRODUCT_ID, productId)
+                .putExtra(EXTRA_ACTION_ID, actionId)
                 .putExtra(EXTRA_PLATE, normalizePlate(plate))
-                .putExtra(EXTRA_START_AT, startAt)
-                .putExtra(EXTRA_END_AT, endAt)
-                .putExtra(EXTRA_FROM_PLAN, fromPlan)
+            startService(context, intent)
+        }
+
+        /** Bring the running service (and its alarms/notification) in line with prefs. */
+        fun sync(context: Context) {
+            val app = context.applicationContext
+            if (Prefs(app).activeSessions.isEmpty()) {
+                app.stopService(Intent(app, ParkingService::class.java))
+                return
+            }
+            startService(app, Intent(app, ParkingService::class.java).setAction(ACTION_SYNC))
+        }
+
+        /** Tear the service down without calling the API (logout / credential wipe). */
+        fun shutdown(context: Context) {
+            val app = context.applicationContext
+            Prefs(app).activeSessions.forEach { cancelSessionAlarms(app, it) }
+            app.stopService(Intent(app, ParkingService::class.java))
+        }
+
+        private fun startService(context: Context, intent: Intent) {
             if (Build.VERSION.SDK_INT >= 26) {
                 context.startForegroundService(intent)
             } else {
@@ -87,20 +118,58 @@ class ParkingService : Service() {
             }
         }
 
-        fun stop(context: Context) {
-            val intent = Intent(context, ParkingService::class.java).setAction(ACTION_STOP)
-            if (Build.VERSION.SDK_INT >= 26) {
-                context.startForegroundService(intent)
+        fun cancelSessionAlarms(context: Context, session: ActiveParkingSession) {
+            val alarmManager = context.getSystemService(AlarmManager::class.java) ?: return
+            alarmManager.cancel(renewPendingIntent(context, session))
+            alarmManager.cancel(endPendingIntent(context, session))
+        }
+
+        private fun sessionKey(productId: String, plate: String): String = "$productId|$plate"
+
+        private fun requestCode(action: String, session: ActiveParkingSession): Int =
+            ("$action|${session.key}").hashCode() and 0x00FFFFFF
+
+        private fun renewPendingIntent(context: Context, session: ActiveParkingSession): PendingIntent {
+            val intent = sessionIntent(context, ACTION_RENEW, session)
+            return if (Build.VERSION.SDK_INT >= 26) {
+                PendingIntent.getForegroundService(context, requestCode(ACTION_RENEW, session), intent, PENDING_FLAGS)
             } else {
-                context.startService(intent)
+                PendingIntent.getService(context, requestCode(ACTION_RENEW, session), intent, PENDING_FLAGS)
             }
         }
+
+        private fun endPendingIntent(context: Context, session: ActiveParkingSession): PendingIntent {
+            val intent = sessionIntent(context, ACTION_AUTO_STOP, session)
+            return if (Build.VERSION.SDK_INT >= 26) {
+                PendingIntent.getForegroundService(context, requestCode(ACTION_AUTO_STOP, session), intent, PENDING_FLAGS)
+            } else {
+                PendingIntent.getService(context, requestCode(ACTION_AUTO_STOP, session), intent, PENDING_FLAGS)
+            }
+        }
+
+        private fun stopPendingIntent(context: Context, session: ActiveParkingSession): PendingIntent {
+            val intent = sessionIntent(context, ACTION_STOP, session)
+            return if (Build.VERSION.SDK_INT >= 26) {
+                PendingIntent.getForegroundService(context, requestCode(ACTION_STOP, session), intent, PENDING_FLAGS)
+            } else {
+                PendingIntent.getService(context, requestCode(ACTION_STOP, session), intent, PENDING_FLAGS)
+            }
+        }
+
+        private fun sessionIntent(context: Context, action: String, session: ActiveParkingSession): Intent =
+            Intent(context, ParkingService::class.java)
+                .setAction(action)
+                .putExtra(EXTRA_PRODUCT_ID, session.productId)
+                .putExtra(EXTRA_PLATE, session.plate)
+                .putExtra(EXTRA_ACTION_ID, session.actionId)
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private lateinit var prefs: Prefs
     private val api get() = TwoParkApi.instance
-    private var currentJob: Job? = null
+    private val jobs = mutableMapOf<String, Job>()
+    private var scheduledSessions: List<ActiveParkingSession> = emptyList()
+    private var lastRenewError: String? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -112,46 +181,27 @@ class ParkingService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
-            ACTION_START -> {
-                val plate = intent.getStringExtra(EXTRA_PLATE).orEmpty()
-                val endAt = intent.getLongExtra(EXTRA_END_AT, 0L)
-                goForeground(buildNotification(getString(R.string.notification_starting)))
-                startParking(plate, endAt)
-            }
-            ACTION_ADOPT -> {
-                val plate = intent.getStringExtra(EXTRA_PLATE).orEmpty()
-                val startAt = intent.getLongExtra(EXTRA_START_AT, 0L)
-                val endAt = intent.getLongExtra(EXTRA_END_AT, 0L)
-                val fromPlan = intent.getBooleanExtra(EXTRA_FROM_PLAN, false)
-                adoptParking(plate, startAt, endAt, fromPlan)
-            }
-            ACTION_AUTO_STOP -> {
-                if ((prefs.isParking) && (prefs.activeEndAt > 0L)) {
-                    goForeground(activeNotification())
-                    autoStopParking()
-                } else {
+            ACTION_START -> handleStart(intent)
+            ACTION_STOP -> handleStop(intent)
+            ACTION_RENEW -> handleRenew(intent)
+            ACTION_AUTO_STOP -> handleAutoStop(intent)
+            ACTION_SYNC -> {
+                if (prefs.activeSessions.isEmpty()) {
+                    goForeground(buildSimpleNotification(getString(R.string.notification_stopping)))
                     stopSelfCompletely()
-                }
-            }
-            ACTION_RENEW -> {
-                if (prefs.isParking) {
-                    goForeground(activeNotification())
-                    renewParking()
                 } else {
-                    stopSelfCompletely()
+                    goForeground(activeNotification())
+                    rescheduleAll()
+                    onStateChanged?.invoke()
                 }
-            }
-            ACTION_STOP -> {
-                goForeground(buildNotification(getString(R.string.notification_stopping)))
-                stopParking()
             }
             else -> {
-                // Restarted by the system: resume state if we were parking.
-                if (prefs.isParking) {
+                // Restarted by the system: resume all persisted sessions.
+                if (prefs.activeSessions.isNotEmpty()) {
                     goForeground(activeNotification())
-                    scheduleMidnightRenewal()
-                    scheduleEndAlarm(prefs.activeEndAt)
+                    rescheduleAll()
                 } else {
+                    goForeground(buildSimpleNotification(getString(R.string.notification_stopping)))
                     stopSelfCompletely()
                 }
             }
@@ -159,167 +209,231 @@ class ParkingService : Service() {
         return START_STICKY
     }
 
-    private fun startParking(plate: String, endAt: Long) {
-        if (plate.isBlank()) {
-            stopSelfCompletely()
-            return
-        }
-        currentJob?.cancel()
-        currentJob = scope.launch {
-            try {
-                ensureCredentials()
-                withContext(Dispatchers.IO) {
-                    api.start(prefs.productId, prefs.productLocation.ifBlank { null }, plate)
-                }
-                prefs.activePlate = plate
-                prefs.activeSince = System.currentTimeMillis()
-                // Ignore stale end times that passed while starting.
-                prefs.activeEndAt = endAt.takeIf { it > System.currentTimeMillis() } ?: 0L
-                prefs.activeFromPlan = false
-                lastError = null
-                refreshBalance()
-                goForeground(activeNotification())
-                scheduleMidnightRenewal()
-                scheduleEndAlarm(prefs.activeEndAt)
-                SessionScheduler.onActiveSessionChanged(this@ParkingService)
-                onStateChanged?.invoke()
-            } catch (_: AuthFailedException) {
-                handleAuthFailure()
-            } catch (e: Exception) {
-                lastError = e.message ?: e.toString()
-                prefs.clearActiveParking()
-                onStateChanged?.invoke()
-                stopSelfCompletely()
-            }
-        }
+    private fun launchSession(key: String, block: suspend () -> Unit) {
+        jobs.remove(key)?.cancel()
+        jobs[key] = scope.launch { block() }
     }
 
-    /**
-     * Take over a session the server already reports as active — started on the
-     * web, or auto-started from a planned session. Unlike [startParking] this
-     * issues no start action (the session already exists); it mirrors the
-     * server's window locally and schedules the matching end.
-     */
-    private fun adoptParking(plate: String, startAt: Long, endAt: Long, fromPlan: Boolean) {
-        if (plate.isBlank()) {
-            stopSelfCompletely()
-            return
-        }
-        // Set state before foregrounding so the ongoing notification is accurate.
-        prefs.activePlate = plate
-        prefs.activeSince = startAt.takeIf { it > 0L } ?: System.currentTimeMillis()
-        prefs.activeEndAt = endAt.takeIf { it > System.currentTimeMillis() } ?: 0L
-        prefs.activeFromPlan = fromPlan
-        lastError = null
-        goForeground(activeNotification())
-        // The ongoing notification now announces this session; drop the one-shot
-        // "planned session started" so the same start is not shown twice.
-        SessionScheduler.clearStartedEvent(this)
-        currentJob?.cancel()
-        currentJob = scope.launch {
-            refreshBalance()
-            goForeground(activeNotification())
-            if (prefs.activeEndAt > 0L) {
-                // The server session ends at a known time; do not renew past it.
-                cancelAlarm()
-                scheduleEndAlarm(prefs.activeEndAt)
+    private fun handleStart(intent: Intent) {
+        val productId = intent.getStringExtra(EXTRA_PRODUCT_ID).orEmpty().ifBlank { prefs.productId }
+        val plate = normalizePlate(intent.getStringExtra(EXTRA_PLATE).orEmpty())
+        val location = intent.getStringExtra(EXTRA_LOCATION)?.takeIf { it.isNotBlank() }
+        val endAt = intent.getLongExtra(EXTRA_END_AT, 0L)
+        if (plate.isBlank() || productId.isBlank()) {
+            if (prefs.activeSessions.isEmpty()) {
+                goForeground(buildSimpleNotification(getString(R.string.notification_stopping)))
+                stopSelfCompletely()
             } else {
-                cancelEndAlarm()
-                scheduleMidnightRenewal()
+                goForeground(activeNotification())
             }
-            SessionScheduler.onActiveSessionChanged(this@ParkingService)
             onStateChanged?.invoke()
+            return
         }
-    }
-
-    private fun renewParking() {
-        val plate = prefs.activePlate
-        currentJob?.cancel()
-        currentJob = scope.launch {
+        goForeground(
+            if (prefs.activeSessions.isEmpty()) {
+                buildSimpleNotification(getString(R.string.notification_starting))
+            } else {
+                activeNotification()
+            },
+        )
+        launchSession(sessionKey(productId, plate)) {
             try {
                 ensureCredentials()
-                withContext(Dispatchers.IO) {
-                    // The previous action expired at 23:59:59; start a new one
-                    // for the new day unless one is somehow still running.
-                    val active = api.findActiveMember(prefs.productId, plate)
-                    if (active == null) {
-                        api.start(prefs.productId, prefs.productLocation.ifBlank { null }, plate)
-                    }
+                val action = withContext(Dispatchers.IO) {
+                    api.start(productId, location, plate)
                 }
+                val now = System.currentTimeMillis()
+                val session = ActiveParkingSession(
+                    actionId = action.id,
+                    productId = productId,
+                    plate = plate,
+                    nickname = action.nickname,
+                    since = now,
+                    endAt = endAt.takeIf { it > now } ?: 0L,
+                    fromPlan = false,
+                    location = location,
+                )
+                prefs.addOrUpdateActiveSession(session)
                 lastError = null
-                refreshBalance()
+                lastRenewError = null
+                refreshBalance(productId)
                 goForeground(activeNotification())
-                scheduleMidnightRenewal()
+                rescheduleAll()
                 SessionScheduler.onActiveSessionChanged(this@ParkingService)
                 onStateChanged?.invoke()
             } catch (_: AuthFailedException) {
                 handleAuthFailure()
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 lastError = e.message ?: e.toString()
-                goForeground(
-                    buildNotification(
-                        getString(R.string.notification_renew_failed, lastError),
-                    ),
-                )
-                // Retry in 5 minutes; parking should stay on until user stops it.
-                scheduleAlarm(System.currentTimeMillis() + (5 * 60_000L))
+                if (prefs.activeSessions.isNotEmpty()) {
+                    goForeground(activeNotification())
+                    rescheduleAll()
+                }
+                onStateChanged?.invoke()
+                if (prefs.activeSessions.isEmpty()) {
+                    stopSelfCompletely()
+                }
             }
         }
     }
 
-    private fun stopParking() {
-        val plate = prefs.activePlate
-        currentJob?.cancel()
-        currentJob = scope.launch {
-            lastError = try {
-                if (plate.isNotBlank()) {
-                    ensureCredentials()
-                    withContext(Dispatchers.IO) { api.stop(prefs.productId, plate) }
-                }
-                null
+    private fun handleStop(intent: Intent) {
+        val productId = intent.getStringExtra(EXTRA_PRODUCT_ID).orEmpty().ifBlank { prefs.productId }
+        val plate = normalizePlate(intent.getStringExtra(EXTRA_PLATE).orEmpty())
+        val actionId = intent.getStringExtra(EXTRA_ACTION_ID).orEmpty()
+        goForeground(buildSimpleNotification(getString(R.string.notification_stopping)))
+        launchSession(sessionKey(productId, plate)) {
+            var error: String? = null
+            try {
+                ensureCredentials()
+                withContext(Dispatchers.IO) { stopOnServer(productId, plate, actionId) }
             } catch (_: AuthFailedException) {
                 handleAuthFailure()
-                return@launch
+                return@launchSession
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                e.message ?: e.toString()
-            } finally {
-                prefs.clearActiveParking()
-                cancelAlarm()
-                cancelEndAlarm()
+                error = e.message ?: e.toString()
+            }
+            // Keep the session on failure so the user can retry the stop.
+            val removed = prefs.findActiveSession(productId, plate).takeIf { error == null }
+            if (removed != null) {
+                prefs.removeActiveSession(productId, plate)
+                cancelSessionAlarms(this@ParkingService, removed)
+            }
+            lastError = error
+            SessionScheduler.onActiveSessionChanged(this@ParkingService)
+            afterSessionChanged()
+        }
+    }
+
+    private fun handleRenew(intent: Intent) {
+        val productId = intent.getStringExtra(EXTRA_PRODUCT_ID).orEmpty().ifBlank { prefs.productId }
+        val plate = normalizePlate(intent.getStringExtra(EXTRA_PLATE).orEmpty())
+        val session = prefs.findActiveSession(productId, plate)
+        if (session == null) {
+            if (prefs.activeSessions.isEmpty()) {
+                goForeground(buildSimpleNotification(getString(R.string.notification_stopping)))
+                stopSelfCompletely()
+            } else {
+                goForeground(activeNotification())
+            }
+            return
+        }
+        goForeground(activeNotification())
+        launchSession(sessionKey(productId, plate)) {
+            try {
+                ensureCredentials()
+                val current = prefs.findActiveSession(productId, plate) ?: return@launchSession
+                val active = withContext(Dispatchers.IO) { api.findActiveAction(productId, plate) }
+                val newAction = active ?: withContext(Dispatchers.IO) {
+                    api.start(productId, current.location, plate)
+                }
+                val updated = current.copy(
+                    actionId = newAction.id,
+                    nickname = newAction.nickname ?: current.nickname,
+                )
+                prefs.addOrUpdateActiveSession(updated)
+                lastRenewError = null
+                lastError = null
+                refreshBalance(productId)
+                scheduleSession(updated)
+                scheduledSessions = prefs.activeSessions
+                goForeground(activeNotification())
                 SessionScheduler.onActiveSessionChanged(this@ParkingService)
                 onStateChanged?.invoke()
-                stopSelfCompletely()
+            } catch (_: AuthFailedException) {
+                handleAuthFailure()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val message = e.message ?: e.toString()
+                lastError = message
+                lastRenewError = message
+                val current = prefs.findActiveSession(productId, plate)
+                if (current != null) {
+                    scheduleRenewRetry(current)
+                    goForeground(activeNotification())
+                } else if (prefs.activeSessions.isEmpty()) {
+                    stopSelfCompletely()
+                    return@launchSession
+                }
+                onStateChanged?.invoke()
             }
+        }
+    }
+
+    private fun handleAutoStop(intent: Intent) {
+        val productId = intent.getStringExtra(EXTRA_PRODUCT_ID).orEmpty().ifBlank { prefs.productId }
+        val plate = normalizePlate(intent.getStringExtra(EXTRA_PLATE).orEmpty())
+        val session = prefs.findActiveSession(productId, plate)
+        if (session == null) {
+            if (prefs.activeSessions.isEmpty()) {
+                goForeground(buildSimpleNotification(getString(R.string.notification_stopping)))
+                stopSelfCompletely()
+            } else {
+                goForeground(activeNotification())
+            }
+            return
+        }
+        goForeground(activeNotification())
+        launchSession(sessionKey(productId, plate)) {
+            var error: String? = null
+            try {
+                ensureCredentials()
+                withContext(Dispatchers.IO) { stopOnServer(productId, plate, session.actionId) }
+            } catch (_: AuthFailedException) {
+                handleAuthFailure()
+                return@launchSession
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                error = e.message ?: e.toString()
+            }
+            val current = prefs.findActiveSession(productId, plate).takeIf { error == null }
+            if (current != null) {
+                prefs.removeActiveSession(productId, plate)
+                cancelSessionAlarms(this@ParkingService, current)
+                SessionScheduler.onSessionEnded(this@ParkingService, current.plate)
+            }
+            lastError = error
+            SessionScheduler.onActiveSessionChanged(this@ParkingService)
+            afterSessionChanged()
         }
     }
 
     /**
-     * Planned end time reached: stop server-side and report. Unlike a manual
-     * stop this leaves a "parking ended" notification behind. Failures still
-     * end the local state: the planned time has passed either way.
+     * Stop by the stored action id; if that id is stale (renewed or changed
+     * server-side) fall back to looking the active action up by plate.
      */
-    private fun autoStopParking() {
-        val plate = prefs.activePlate
-        currentJob?.cancel()
-        currentJob = scope.launch {
-            lastError = try {
-                if (plate.isNotBlank()) {
-                    ensureCredentials()
-                    withContext(Dispatchers.IO) { api.stop(prefs.productId, plate) }
-                }
-                null
-            } catch (_: AuthFailedException) {
-                handleAuthFailure()
-                return@launch
-            } catch (e: Exception) {
-                e.message ?: e.toString()
+    private suspend fun stopOnServer(productId: String, plate: String, actionId: String) {
+        if (actionId.isNotBlank()) {
+            try {
+                api.stopAction(productId, actionId)
+                return
+            } catch (e: AuthFailedException) {
+                throw e
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Fall through to the by-plate lookup.
             }
-            prefs.clearActiveParking()
-            cancelAlarm()
-            cancelEndAlarm()
-            SessionScheduler.onSessionEnded(this@ParkingService, plate)
+        }
+        if (plate.isNotBlank()) api.stop(productId, plate)
+    }
+
+    /** Refresh foreground notification, alarms and listeners after prefs changed. */
+    private fun afterSessionChanged() {
+        if (prefs.activeSessions.isEmpty()) {
+            scheduledSessions = emptyList()
             onStateChanged?.invoke()
             stopSelfCompletely()
+        } else {
+            rescheduleAll()
+            goForeground(activeNotification())
+            onStateChanged?.invoke()
         }
     }
 
@@ -331,26 +445,29 @@ class ParkingService : Service() {
 
     /**
      * Saved credentials were rejected: full wipe (same scope as manual
-     * logout), cancel any renewal alarm, and leave a notification behind
+     * logout), cancel every session alarm, and leave a notification behind
      * instead of retrying with dead credentials.
      */
     private fun handleAuthFailure() {
-        currentJob?.cancel()
+        jobs.values.forEach { it.cancel() }
+        jobs.clear()
+        (prefs.activeSessions + scheduledSessions).distinctBy { it.key }
+            .forEach { cancelSessionAlarms(this, it) }
+        scheduledSessions = emptyList()
         SessionScheduler.cancelAll(this)
         prefs.clearAll()
         api.logout()
-        cancelAlarm()
-        cancelEndAlarm()
-        notify(buildNotification(getString(R.string.notification_logged_out)))
+        lastRenewError = null
+        notify(buildSimpleNotification(getString(R.string.notification_logged_out)))
         onStateChanged?.invoke()
         stopSelfCompletely()
     }
 
     /** Best-effort balance refresh for display purposes; never fails the caller. */
-    private suspend fun refreshBalance() {
+    private suspend fun refreshBalance(productId: String) {
         try {
-            val balance = withContext(Dispatchers.IO) { api.getBalance(prefs.productId) }
-            prefs.lastBalance = balance.formatted
+            val balance = withContext(Dispatchers.IO) { api.getBalance(productId) }
+            if (productId == prefs.productId) prefs.lastBalance = balance.formatted
         } catch (_: Exception) {
             // Keep the previous known balance.
         }
@@ -361,65 +478,48 @@ class ParkingService : Service() {
         stopSelf()
     }
 
-    // --- Midnight renewal alarm ---
+    // --- Per-session alarms ---
 
-    private fun renewPendingIntent(): PendingIntent {
-        val intent = Intent(this, ParkingService::class.java).setAction(ACTION_RENEW)
-        val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        return if (Build.VERSION.SDK_INT >= 26) {
-            PendingIntent.getForegroundService(this, 1, intent, flags)
-        } else {
-            PendingIntent.getService(this, 1, intent, flags)
+    private fun rescheduleAll() {
+        val current = prefs.activeSessions
+        val currentKeys = current.map { it.key }.toSet()
+        scheduledSessions.filter { it.key !in currentKeys }
+            .forEach { cancelSessionAlarms(this, it) }
+        current.forEach { scheduleSession(it) }
+        scheduledSessions = current
+    }
+
+    private fun scheduleSession(session: ActiveParkingSession) {
+        cancelSessionAlarms(this, session)
+        val now = System.currentTimeMillis()
+        // A known end is a planned/manual stop time. Planned multi-day sessions
+        // rely on the server's later scheduled legs; manual known ends still
+        // renew at midnight while they remain before the end time.
+        if (session.endAt > now) {
+            scheduleExactOrFallback(session.endAt, endPendingIntent(this, session))
+        }
+        val needsMidnightRenewal = (session.endAt == 0L) || !session.fromPlan
+        if (needsMidnightRenewal) {
+            scheduleExactOrFallback(nextMidnightMillis(), renewPendingIntent(this, session))
         }
     }
 
-    private fun scheduleMidnightRenewal() {
-        val nextMidnight = Calendar.getInstance().apply {
+    private fun scheduleRenewRetry(session: ActiveParkingSession) {
+        scheduleExactOrFallback(
+            System.currentTimeMillis() + RETRY_DELAY_MS,
+            renewPendingIntent(this, session),
+        )
+    }
+
+    private fun nextMidnightMillis(): Long =
+        Calendar.getInstance().apply {
             add(Calendar.DAY_OF_YEAR, 1)
             set(Calendar.HOUR_OF_DAY, 0)
             set(Calendar.MINUTE, 0)
             set(Calendar.SECOND, 30)
             set(Calendar.MILLISECOND, 0)
         }.timeInMillis
-        scheduleAlarm(nextMidnight)
-    }
 
-    private fun scheduleAlarm(triggerAtMillis: Long) {
-        scheduleExactOrFallback(triggerAtMillis, renewPendingIntent())
-    }
-
-    private fun cancelAlarm() {
-        val alarmManager = getSystemService(ALARM_SERVICE) as AlarmManager
-        alarmManager.cancel(renewPendingIntent())
-    }
-
-    // --- Planned end-time alarm ---
-
-    private fun endPendingIntent(): PendingIntent {
-        val intent = Intent(this, ParkingService::class.java).setAction(ACTION_AUTO_STOP)
-        val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        return if (Build.VERSION.SDK_INT >= 26) {
-            PendingIntent.getForegroundService(this, 3, intent, flags)
-        } else {
-            PendingIntent.getService(this, 3, intent, flags)
-        }
-    }
-
-    /** No-op when [endAtMillis] is not a future planned end. */
-    private fun scheduleEndAlarm(endAtMillis: Long) {
-        if (endAtMillis <= System.currentTimeMillis()) return
-        scheduleExactOrFallback(endAtMillis, endPendingIntent())
-    }
-
-    private fun cancelEndAlarm() {
-        val alarmManager = getSystemService(ALARM_SERVICE) as AlarmManager
-        alarmManager.cancel(endPendingIntent())
-    }
-
-    /**
-     * Exact alarms need SCHEDULE_EXACT_ALARM on API 31+; fall back to an
-     * inexact alarm when the user did not grant it instead of crashing.
-     */
     private fun scheduleExactOrFallback(triggerAtMillis: Long, intent: PendingIntent) {
         SessionScheduler.scheduleExactOrFallback(this, triggerAtMillis, intent)
     }
@@ -430,36 +530,112 @@ class ParkingService : Service() {
         NotificationChannels.ensure(this)
     }
 
+    private fun contentIntent(): PendingIntent = PendingIntent.getActivity(
+        this,
+        0,
+        Intent(this, MainActivity::class.java),
+        PENDING_FLAGS,
+    )
+
     private fun activeNotification(): Notification {
-        val since = SimpleDateFormat("HH:mm", Locale.ROOT).format(Date(prefs.activeSince))
-        val balance = prefs.lastBalance
-        val endAt = prefs.activeEndAt
-        val text = if (balance.isNotBlank()) {
-            if (endAt > 0L) {
-                getString(
+        val sessions = prefs.activeSessions
+        if (sessions.isEmpty()) {
+            return buildSimpleNotification(getString(R.string.notification_stopping))
+        }
+        val title: String
+        val text: String
+        val lines = mutableListOf<String>()
+        if (sessions.size == 1) {
+            val session = sessions[0]
+            title = getString(
+                if (session.fromPlan) R.string.notification_title_planned else R.string.notification_title
+            )
+            val since = formatClock(session.since)
+            val balance = if (session.productId == prefs.productId) prefs.lastBalance else ""
+            text = when {
+                balance.isNotBlank() && session.endAt > 0L -> getString(
                     R.string.notification_text_balance_until,
-                    prefs.activePlate, since, balance, formatNotifEnd(endAt),
+                    session.plate, since, balance, formatNotifEnd(session.endAt),
                 )
-            } else {
-                getString(R.string.notification_text_balance, prefs.activePlate, since, balance)
+                balance.isNotBlank() -> getString(
+                    R.string.notification_text_balance, session.plate, since, balance,
+                )
+                session.endAt > 0L -> getString(
+                    R.string.notification_text_until, session.plate, since, formatNotifEnd(session.endAt),
+                )
+                else -> getString(R.string.notification_text, session.plate, since)
             }
+            lines.add(text)
         } else {
-            if (endAt > 0L) {
-                getString(
-                    R.string.notification_text_until,
-                    prefs.activePlate, since, formatNotifEnd(endAt),
+            title = resources.getQuantityString(R.plurals.notification_title_multi, sessions.size, sessions.size)
+            text = sessions.joinToString(", ") { it.plate }
+            sessions.forEach { session ->
+                val since = formatClock(session.since)
+                lines.add(
+                    if (session.endAt > 0L) {
+                        getString(
+                            R.string.notification_text_until,
+                            session.plate, since, formatNotifEnd(session.endAt),
+                        )
+                    } else {
+                        getString(R.string.notification_text, session.plate, since)
+                    },
                 )
-            } else {
-                getString(R.string.notification_text, prefs.activePlate, since)
             }
         }
-        val titleRes = if (prefs.activeFromPlan) {
-            R.string.notification_title_planned
-        } else {
-            R.string.notification_title
+        lastRenewError?.let { error ->
+            lines.add(getString(R.string.notification_renew_failed, error))
         }
-        return buildNotification(text, showStop = true, titleRes = titleRes)
+
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_car)
+            .setContentTitle(title)
+            .setContentText(text)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(lines.joinToString("\n")))
+            .setContentIntent(contentIntent())
+            .setCategory(Notification.CATEGORY_STATUS)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setShowWhen(true)
+            .setWhen(
+                sessions.minOfOrNull { it.since.takeIf { time -> time > 0L } ?: System.currentTimeMillis() }
+                    ?: System.currentTimeMillis()
+            )
+
+        if (sessions.size <= MAX_NOTIFICATION_STOP_ACTIONS) {
+            sessions.forEach { session ->
+                val label = if (sessions.size == 1) {
+                    getString(R.string.notification_action_stop)
+                } else {
+                    getString(R.string.notification_action_stop_plate, session.plate)
+                }
+                builder.addAction(
+                    android.R.drawable.ic_media_pause,
+                    label,
+                    stopPendingIntent(this, session),
+                )
+            }
+        }
+        return builder.build()
     }
+
+    private fun buildSimpleNotification(
+        text: String,
+        titleRes: Int = R.string.notification_title,
+    ): Notification = NotificationCompat.Builder(this, CHANNEL_ID)
+        .setSmallIcon(R.drawable.ic_car)
+        .setContentTitle(getString(titleRes))
+        .setContentText(text)
+        .setContentIntent(contentIntent())
+        .setCategory(Notification.CATEGORY_STATUS)
+        .setOngoing(true)
+        .setOnlyAlertOnce(true)
+        .setShowWhen(true)
+        .setWhen(System.currentTimeMillis())
+        .build()
+
+    private fun formatClock(millis: Long): String =
+        SimpleDateFormat("HH:mm", Locale.ROOT).format(Date(if (millis > 0L) millis else System.currentTimeMillis()))
 
     /** Short end-time form: "18:00" today, "5 Mar 10:00" on another day. */
     private fun formatNotifEnd(endAtMillis: Long): String {
@@ -469,43 +645,6 @@ class ParkingService : Service() {
             endDay[Calendar.DAY_OF_YEAR] == today[Calendar.DAY_OF_YEAR]
         val pattern = if (sameDay) "HH:mm" else "d MMM HH:mm"
         return SimpleDateFormat(pattern, Locale.getDefault()).format(Date(endAtMillis))
-    }
-
-    private fun buildNotification(
-        text: String,
-        showStop: Boolean = false,
-        titleRes: Int = R.string.notification_title,
-    ): Notification {
-        val contentFlags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        val contentIntent = PendingIntent.getActivity(
-            this, 0, Intent(this, MainActivity::class.java), contentFlags
-        )
-
-        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_car)
-            .setContentTitle(getString(titleRes))
-            .setContentText(text)
-            .setContentIntent(contentIntent)
-            .setCategory(Notification.CATEGORY_STATUS)
-            .setOngoing(true)
-            .setOnlyAlertOnce(true)
-            .setShowWhen(true)
-            .setWhen(if (prefs.activeSince > 0) prefs.activeSince else System.currentTimeMillis())
-
-        if (showStop) {
-            val stopIntent = Intent(this, ParkingService::class.java).setAction(ACTION_STOP)
-            val stopPending = if (Build.VERSION.SDK_INT >= 26) {
-                PendingIntent.getForegroundService(this, 2, stopIntent, contentFlags)
-            } else {
-                PendingIntent.getService(this, 2, stopIntent, contentFlags)
-            }
-            builder.addAction(
-                android.R.drawable.ic_media_pause,
-                getString(R.string.notification_action_stop),
-                stopPending,
-            )
-        }
-        return builder.build()
     }
 
     private fun notify(notification: Notification) {
@@ -526,7 +665,9 @@ class ParkingService : Service() {
     }
 
     override fun onDestroy() {
-        currentJob?.cancel()
+        jobs.values.forEach { it.cancel() }
+        jobs.clear()
+        scope.cancel()
         super.onDestroy()
     }
 }
