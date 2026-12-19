@@ -35,8 +35,8 @@ android {
             // builds (and all debug builds) still work without the secrets.
             signingConfig = System.getenv("MIJN3PARK_KEYSTORE_FILE")
                 ?.let { signingConfigs.getByName("release") }
-            isMinifyEnabled = false
-            isShrinkResources = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
