@@ -26,6 +26,9 @@ jobs:
       release: ${{ steps.get-version.outputs.release }}
       tag: ${{ steps.get-version.outputs.tag }}
       version: ${{ steps.get-version.outputs.version }}
+      # The build job runs on another runner, so pass the notes as text
+      # (release-notes-file would be a path on this runner only).
+      release-notes: ${{ steps.get-version.outputs.release-notes }}
     steps:
       - name: Get semantic version
         uses: RonaldPhilipsen/semVersie@d9fb879058f41166c1b18f7974eaed5620dd596b # v2.3.6
@@ -135,6 +138,15 @@ jobs:
           service_account: ${{ vars.GOOGLE_SERVICE_ACCOUNT }}
           workload_identity_provider: ${{ vars.GOOGLE_WORKLOAD_IDENTITY_PROVIDER }}
 
+      # upload-google-play reads one `whatsnew-<locale>` file per language from
+      # whatsNewDirectory. Play caps notes at 500 characters per language.
+      - name: Prepare Play release notes
+        env:
+          RELEASE_NOTES: ${{ needs.release.outputs.release-notes }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/whatsnew"
+          printf '%s' "$RELEASE_NOTES" | head -c 500 > "$RUNNER_TEMP/whatsnew/whatsnew-en-US"
+
       - name: Publish to Google Play
         uses: r0adkll/upload-google-play@e738b9dd8f2476ea806d921b64aacd24f34515a5 # v1.1.5
         with:
@@ -144,3 +156,4 @@ jobs:
           tracks: internal,alpha
           status: completed
           releaseName: ${{ needs.release.outputs.version }}
+          whatsNewDirectory: ${{ runner.temp }}/whatsnew
