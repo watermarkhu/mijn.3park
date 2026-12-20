@@ -81,12 +81,14 @@ jobs:
           # it (work pushed after the merge). Only reset when nothing new has
           # landed on dev since the merge; otherwise keep it and just make sure
           # the promotion PR exists.
+          expected_dev_sha=""
           if git show-ref --verify --quiet refs/remotes/origin/dev; then
             current="$(git rev-parse refs/remotes/origin/dev)"
             if [[ -n "${MERGED_HEAD_SHA}" && "${current}" != "${MERGED_HEAD_SHA}" ]]; then
               echo "dev moved to ${current} after the merge; leaving it untouched."
               exit 0
             fi
+            expected_dev_sha="${current}"
           fi
 
           git checkout -B dev
@@ -94,14 +96,9 @@ jobs:
           # between, so give the new cycle a marker commit.
           git commit --allow-empty -m "chore: start new dev cycle"
 
-          # On a merge we know exactly what dev pointed at, so lease on that
-          # value; on manual dispatch fall back to the fetched remote-tracking
-          # ref (still refuses to clobber a concurrent push).
-          if [[ -n "${MERGED_HEAD_SHA}" ]]; then
-            git push --force-with-lease=dev:"${MERGED_HEAD_SHA}" origin dev
-          else
-            git push --force-with-lease origin dev
-          fi
+          # Lease on the state observed after fetch. An empty value expects the
+          # remote branch to be absent (as after GitHub deletes it on merge).
+          git push --force-with-lease="refs/heads/dev:${expected_dev_sha}" origin dev
 
       - name: Open draft dev -> main PR
         env:
