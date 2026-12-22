@@ -25,11 +25,12 @@ import androidx.preference.PreferenceFragmentCompat
 import androidx.preference.SwitchPreferenceCompat
 import androidx.recyclerview.widget.RecyclerView
 import kotlinx.coroutines.launch
+import java.util.Locale
 
 /**
  * Settings screen built from [R.xml.settings]: account, active/default product,
  * reminder cadence, notification permission, appearance (theme + Material 3
- * Expressive), language, and about (version + GitHub).
+ * Expressive + plate style), language, and about (version + GitHub).
  */
 class SettingsFragment : PreferenceFragmentCompat() {
 
@@ -241,6 +242,33 @@ class SettingsFragment : PreferenceFragmentCompat() {
             }
             true
         }
+
+        setUpPlateStyle(themePrefs)
+    }
+
+    private fun setUpPlateStyle(themePrefs: ThemePrefs) {
+        val pref = findPreference<ListPreference>("plate_style") ?: return
+        val locale = resources.configuration.locales[0]
+        val options = listOf(PlateThemes.none) +
+            PlateThemes.countries.sortedBy { plateThemeName(it, locale).lowercase(locale) }
+        pref.entries = options.map { plateThemeName(it, locale) as CharSequence }.toTypedArray()
+        pref.entryValues = options.map { it.id as CharSequence }.toTypedArray()
+        pref.value = PlateThemes.find(themePrefs.plateTheme).id
+        pref.setOnPreferenceChangeListener { _, newValue ->
+            val id = newValue as? String ?: return@setOnPreferenceChangeListener false
+            themePrefs.plateTheme = id
+            true
+        }
+    }
+
+    private fun plateThemeName(theme: PlateTheme, locale: Locale): String {
+        if (theme.id == PlateThemes.NONE) return getString(R.string.settings_plate_style_none)
+        val region = theme.region ?: return theme.name
+        // Kosovo's user-assigned code is not in every platform's region table.
+        if (region == "XK") return theme.name
+        return Locale.Builder().setRegion(region).build()
+            .getDisplayCountry(locale)
+            .ifBlank { theme.name }
     }
 
     private fun setUpLanguage() {

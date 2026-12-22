@@ -75,7 +75,13 @@ class ParkFragment : Fragment(R.layout.fragment_park) {
         currentProduct = view.findViewById(R.id.currentProduct)
         plateInput = view.findViewById(R.id.plateInput)
         plateChips = view.findViewById(R.id.plateChips)
-        platePicker = PlatePicker(requireContext(), plateInput, plateChips).apply {
+        platePicker = PlatePicker(
+            requireContext(),
+            plateInput,
+            plateChips,
+            view.findViewById<TextView>(R.id.plateCountryStrip),
+            view.findViewById<TextView>(R.id.plateCountryStripEnd),
+        ).apply {
             onEditFavorite = { showFavoriteDialog(it) }
             onAddFavorite = { prefill -> showFavoriteDialog(null, prefillPlate = prefill) }
             onRemoveLocal = { plate ->

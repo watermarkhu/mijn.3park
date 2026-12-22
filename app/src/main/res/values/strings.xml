@@ -97,6 +97,8 @@
     <string name="settings_theme_dark">Dark</string>
     <string name="settings_expressive">Material 3</string>
     <string name="settings_expressive_summary">Uses the dynamic color palette instead of the standard Material 3 colors.</string>
+    <string name="settings_plate_style">Plate style</string>
+    <string name="settings_plate_style_none">None</string>
     <string name="settings_language">Language</string>
     <string name="settings_language_system">System default</string>
     <string name="settings_language_en">English</string>
