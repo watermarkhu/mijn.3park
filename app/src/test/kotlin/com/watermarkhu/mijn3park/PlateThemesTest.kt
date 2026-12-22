@@ -78,6 +78,13 @@ class PlateThemesTest {
 
         val ukraine = PlateThemes.find("ua")
         assertEquals(0xFFFFD700.toInt(), ukraine.leftBand?.textColor)
+
+        val luxembourg = PlateThemes.find("lu")
+        assertEquals(0xFFFFE600.toInt(), luxembourg.background)
+
+        val liechtenstein = PlateThemes.find("li")
+        assertEquals(0xFF000000.toInt(), liechtenstein.background)
+        assertEquals(0xFFFFFFFF.toInt(), liechtenstein.foreground)
     }
 
     @Test

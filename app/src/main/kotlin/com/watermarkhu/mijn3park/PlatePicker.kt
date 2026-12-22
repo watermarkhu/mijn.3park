@@ -104,16 +104,26 @@ class PlatePicker(
         renderBand(plateCountryStrip, leftBand, isLeft = true)
         renderBand(plateCountryStripEnd, rightBand, isLeft = false)
 
-        val start = dp(if (leftBand != null) 52f else 16f).toInt()
+        val start = dp(
+            if (leftBand == null) {
+                TEXT_PADDING_DP
+            } else {
+                BAND_MARGIN_DP + bandWidthDp(leftBand) + BAND_GAP_DP
+            },
+        ).toInt()
         val end = dp(
             when {
-                rightBand == null -> 16f
-                rightBand.text.isNullOrEmpty() -> 36f
-                else -> 52f
+                rightBand == null -> TEXT_PADDING_DP
+                // Decorative bands have no glyphs to clear: rendered width + margin.
+                rightBand.text.isNullOrEmpty() -> BAND_MARGIN_DP + bandWidthDp(rightBand)
+                else -> BAND_MARGIN_DP + bandWidthDp(rightBand) + BAND_GAP_DP
             },
         ).toInt()
         plateInput.setPaddingRelative(start, inputPaddingTop, end, inputPaddingBottom)
     }
+
+    private fun bandWidthDp(band: PlateBand): Float =
+        if (band.text.isNullOrEmpty()) ACCENT_BAND_WIDTH_DP else TEXT_BAND_WIDTH_DP
 
     private fun renderBand(strip: TextView, band: PlateBand?, isLeft: Boolean) {
         if (band == null) {
@@ -133,7 +143,7 @@ class PlatePicker(
                 else -> 13f
             },
         )
-        val width = dp(if (text.isEmpty()) 22f else 36f).toInt()
+        val width = dp(bandWidthDp(band)).toInt()
         strip.layoutParams?.let { params ->
             params.width = width
             strip.layoutParams = params
@@ -149,6 +159,14 @@ class PlatePicker(
             setColor(band.color)
             cornerRadii = radii
         }
+    }
+
+    private companion object {
+        const val TEXT_PADDING_DP = 16f
+        const val BAND_MARGIN_DP = 2f
+        const val BAND_GAP_DP = 14f
+        const val TEXT_BAND_WIDTH_DP = 36f
+        const val ACCENT_BAND_WIDTH_DP = 22f
     }
 
     private fun roundedPlate(fill: Int, stroke: Int): GradientDrawable =
