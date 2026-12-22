@@ -41,6 +41,10 @@
             app:key="expressive"
             app:title="@string/settings_expressive"
             app:summary="@string/settings_expressive_summary"/>
+        <ListPreference
+            app:key="plate_style"
+            app:title="@string/settings_plate_style"
+            app:useSimpleSummaryProvider="true"/>
     </PreferenceCategory>
 
     <PreferenceCategory app:title="@string/settings_language">

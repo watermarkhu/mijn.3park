@@ -24,8 +24,14 @@ class ThemePrefs(context: Context) {
         get() = prefs.getBoolean(KEY_EXPRESSIVE, false)
         set(value) = prefs.edit { putBoolean(KEY_EXPRESSIVE, value) }
 
+    /** Selected license-plate theme id; defaults to the Dutch plate. */
+    var plateTheme: String
+        get() = PlateThemes.find(prefs.getString(KEY_PLATE_THEME, PlateThemes.DEFAULT_ID)).id
+        set(value) = prefs.edit { putString(KEY_PLATE_THEME, PlateThemes.find(value).id) }
+
     companion object {
         const val PREFS_NAME = "mijn3park_settings"
+        const val KEY_PLATE_THEME = "plate_theme"
         private const val KEY_THEME = "theme"
         private const val KEY_EXPRESSIVE = "expressive"
 

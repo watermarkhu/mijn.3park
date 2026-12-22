@@ -3,6 +3,7 @@ package com.watermarkhu.mijn3park
 import android.os.Bundle
 import android.view.View
 import android.view.ViewGroup
+import android.widget.TextView
 import android.widget.Toast
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
@@ -66,7 +67,13 @@ class PlanEditFragment : Fragment(R.layout.fragment_plan_edit) {
         }
 
         // Selection-only: no favorite add/edit on the editor screen.
-        platePicker = PlatePicker(requireContext(), plateInput, plateChips)
+        platePicker = PlatePicker(
+            requireContext(),
+            plateInput,
+            plateChips,
+            view.findViewById<TextView>(R.id.plateCountryStrip),
+            view.findViewById<TextView>(R.id.plateCountryStripEnd),
+        )
 
         arguments?.let { args ->
             if (args.containsKey(KEY_START)) {
